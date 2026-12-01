@@ -610,6 +610,19 @@ impl Storage {
         order: Order,
         output: &mut [u64],
     ) -> io::Result<usize> {
+        self.search_dnf_in_range(clauses, 0..=u64::MAX, order, output)
+    }
+
+    /// Evaluates a DNF query within inclusive document ID bounds.
+    ///
+    /// Bounds are applied before the output limit. An inverted range matches nothing.
+    pub fn search_dnf_in_range(
+        &self,
+        clauses: &[Vec<u32>],
+        range: std::ops::RangeInclusive<u64>,
+        order: Order,
+        output: &mut [u64],
+    ) -> io::Result<usize> {
         self.ready()?;
         let mut term_indices = BTreeMap::new();
         let mut terms = Vec::new();
@@ -629,7 +642,7 @@ impl Storage {
             }
             indexed_clauses.push(indices);
         }
-        if clauses.is_empty() || output.is_empty() {
+        if clauses.is_empty() || output.is_empty() || range.is_empty() {
             return Ok(0);
         }
 
@@ -647,6 +660,7 @@ impl Storage {
         }
         let mut query = DnfQuery {
             clauses: &indexed_clauses,
+            bounds: (*range.start(), *range.end()),
             order,
             output,
             count: 0,
@@ -1008,6 +1022,7 @@ impl DnfNode<'_> {
 
 struct DnfQuery<'a> {
     clauses: &'a [Vec<usize>],
+    bounds: (u64, u64),
     order: Order,
     output: &'a mut [u64],
     count: usize,
@@ -1027,6 +1042,12 @@ impl<'a> DnfQuery<'a> {
                 intersection & nodes[term].bitmap(shift)
             })
         });
+
+        // The parent selected only prefixes intersecting the interval. This
+        // includes both explicit nodes and the virtual branches of a single leaf.
+        let first = self.bounds.0.saturating_sub(prefix) >> shift;
+        let last = ((self.bounds.1 - prefix) >> shift).min(63);
+        matches &= (u64::MAX << first) & (u64::MAX >> (63 - last));
 
         // Here each bit denotes one complete ID, so the mask is exact.
         if depth == 60 {
@@ -1464,6 +1485,27 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dnf_range_applies_bounds_before_limit_in_both_orders() -> io::Result<()> {
+        let dir = TestDir::new();
+        let mut index = Storage::create(&dir.0, 3)?;
+        index.insert_batch([
+            (0, 0), (0, 15), (0, 16), (0, 17), (0, 63), (0, 64),
+            (1, 16), (1, 17), (1, 64), (2, 63), (2, u64::MAX),
+        ])?;
+        let clauses = &[vec![0, 1], vec![2]];
+        let mut out = [0; 2];
+        let n = index.search_dnf_in_range(clauses, 17..=64, Order::Ascending, &mut out)?;
+        assert_eq!(&out[..n], &[17, 63]);
+        let n = index.search_dnf_in_range(clauses, 17..=64, Order::Descending, &mut out)?;
+        assert_eq!(&out[..n], &[64, 63]);
+        let n = index.search_dnf_in_range(clauses, u64::MAX..=u64::MAX, Order::Ascending, &mut out)?;
+        assert_eq!(&out[..n], &[u64::MAX]);
+        let n = index.search_dnf_in_range(clauses, 18..=62, Order::Ascending, &mut out)?;
+        assert_eq!(n, 0);
         Ok(())
     }
 
