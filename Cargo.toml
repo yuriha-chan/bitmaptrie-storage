@@ -1,0 +1,11 @@
+[package]
+name = "bitmaptrie-storage"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "A persistent bitmap trie for ordered Boolean queries over sets of 64-bit document IDs"
+repository = "https://github.com/yuriha-chan/bitmaptrie-storage"
+publish = false
+
+[lib]
+path = "storage.rs"
