@@ -26,7 +26,7 @@ fn main() -> std::io::Result<()> {
 
 The output slice sets the result limit. DNF results contain distinct IDs in the requested order. An empty outer slice matches no IDs. An empty clause or an out-of-range set ID yields `InvalidInput`.
 
-The index directory is opened exclusively. Each nonempty set has its own file, created on first insertion. A single redo log commits a batch across all affected files, and opening the collection replays any pending batch. New indexes use four-byte slots after the first 30 prefix bits and support up to 8 GiB **per set file**. Use `Storage::create_wide` to create separate set files with eight-byte slots at every depth. Existing single-file indexes remain readable and writable in their original format and retain its size limits.
+The index directory is opened exclusively. Each nonempty set has its own file, created on first insertion. A single redo log commits a batch across all affected files, and opening the collection replays any pending batch. New indexes use four-byte slots after the first 30 prefix bits and support up to 8 GiB **per set file**. Use `Storage::create_wide` to create separate set files with eight-byte slots at every depth. Create a fresh index from the original data when moving from the earlier single-file format.
 
 ## Benchmark
 

@@ -7,8 +7,7 @@
 //! or a dense slot directly. Keys that share their first 60 bits can share
 //! an inline 16-bit terminal mask. New indexes use 32-bit slots after the
 //! first 30 prefix bits. Each nonempty set has its own file of up to 8 GiB.
-//! The original single-file formats can still be opened. Wide collections
-//! created explicitly also use separate files for their sets.
+//! Wide collections also use separate files for their sets.
 //!
 //! A successful insertion or batch is durable. One handle owns the directory
 //! exclusively, and reads see its successful commits. A checksummed redo log
@@ -45,14 +44,11 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"BTRIDX01";
-const NARROW_MAGIC: &[u8; 8] = b"BTRIDX02";
 const SHARDED_MAGIC: &[u8; 8] = b"BTRSET03";
-const BATCH_MAGIC: &[u8; 8] = b"BTRWAL03";
+const BATCH_MAGIC: &[u8; 8] = b"BTRWAL04";
 const SET_START: u64 = HEADER + 8;
 const CACHE_CAPACITY: usize = 128;
 const NARROW_LIMIT: u64 = 1 << 33;
-const LOG_MAGIC: &[u8; 8] = b"BTRWAL01";
 const HEADER: u64 = 16;
 const PAYLOAD: u64 = (1 << 62) - 1;
 const SMALL_CAPACITY: usize = 8;
@@ -302,10 +298,10 @@ impl Edit<'_> {
         self.allocate(&node, false, depth)
     }
 
-    fn add(&mut self, at: u64, key: u64) -> io::Result<()> {
-        let old = match self.writes.get(&at) {
+    fn add(&mut self, key: u64) -> io::Result<()> {
+        let old = match self.writes.get(&HEADER) {
             Some(word) => Link(u64::from_le_bytes(word.bytes)),
-            None => self.storage.read_root(at)?,
+            None => self.storage.read_root()?,
         };
         let new = if old.0 == 0 {
             let mut node = Node::empty();
@@ -316,7 +312,7 @@ impl Edit<'_> {
             self.insert_node(old, 0, key)?
         };
         if new != old {
-            self.put(at, new.0);
+            self.put(HEADER, new.0);
         }
         Ok(())
     }
@@ -377,13 +373,11 @@ pub struct Storage {
     sets: u32,
     narrow: bool,
     poisoned: bool,
-    legacy: Option<Arc<IndexFile>>,
     cache: Mutex<BTreeMap<u32, Arc<IndexFile>>>,
 }
 
 struct IndexFile {
     data: Option<File>,
-    start: u64,
     end: u64,
     narrow: bool,
     mapping: OnceLock<Mapping>,
@@ -395,15 +389,15 @@ type Batch = BTreeMap<u32, (u64, Writes)>;
 impl Storage {
     /// Creates a collection with a separate file for each nonempty set.
     pub fn create(path: impl AsRef<Path>, set_capacity: u32) -> io::Result<Self> {
-        Self::create_with_slots(path.as_ref(), set_capacity, true, false)
+        Self::create_with_slots(path.as_ref(), set_capacity, true)
     }
 
     /// Creates a collection using eight-byte slots at every depth.
     pub fn create_wide(path: impl AsRef<Path>, set_capacity: u32) -> io::Result<Self> {
-        Self::create_with_slots(path.as_ref(), set_capacity, false, false)
+        Self::create_with_slots(path.as_ref(), set_capacity, false)
     }
 
-    fn create_with_slots(path: &Path, sets: u32, narrow: bool, legacy: bool) -> io::Result<Self> {
+    fn create_with_slots(path: &Path, sets: u32, narrow: bool) -> io::Result<Self> {
         if sets == 0 {
             return Err(bad_input("set_capacity must be positive"));
         }
@@ -413,17 +407,9 @@ impl Storage {
         let data = OpenOptions::new().read(true).write(true).create_new(true)
             .open(path.join("index"))?;
         let mut header = [0; HEADER as usize];
-        let magic = if legacy {
-            if narrow { NARROW_MAGIC } else { MAGIC }
-        } else {
-            header[12] = u8::from(narrow);
-            SHARDED_MAGIC
-        };
-        header[..8].copy_from_slice(magic);
+        header[..8].copy_from_slice(SHARDED_MAGIC);
         header[8..12].copy_from_slice(&sets.to_le_bytes());
-        if legacy {
-            data.set_len(HEADER + 8 * u64::from(sets))?;
-        }
+        header[12] = u8::from(narrow);
         data.write_all_at(&header, 0)?;
         data.sync_all()?;
         directory.sync_all()?;
@@ -447,24 +433,13 @@ impl Storage {
         let mut header = [0; HEADER as usize];
         data.read_exact_at(&mut header, 0)?;
         let sets = u32::from_le_bytes(header[8..12].try_into().unwrap());
-        let (legacy, narrow) = match &header[..8] {
-            id if id == MAGIC && header[12] == 0 => (true, false),
-            id if id == NARROW_MAGIC && header[12] == 0 => (true, true),
-            id if id == SHARDED_MAGIC && header[12] <= 1 => (false, header[12] != 0),
-            _ => return Err(invalid("invalid index magic or format")),
-        };
-        if sets == 0 || header[13..] != [0; 3] {
-            return Err(invalid("invalid index header"));
+        if &header[..8] != SHARDED_MAGIC || sets == 0 || header[12] > 1 || header[13..] != [0; 3] {
+            return Err(invalid("invalid per-set index header"));
         }
-        let legacy = if legacy {
-            let start = HEADER + 8 * u64::from(sets);
-            Some(Arc::new(IndexFile::existing(data, start, narrow, false)?))
-        } else {
-            if data.metadata()?.len() != HEADER {
-                return Err(invalid("invalid index manifest length"));
-            }
-            None
-        };
+        if data.metadata()?.len() != HEADER {
+            return Err(invalid("invalid index manifest length"));
+        }
+        let narrow = header[12] != 0;
         Ok(Self {
             directory,
             path: path.to_path_buf(),
@@ -472,7 +447,6 @@ impl Storage {
             sets,
             narrow,
             poisoned: false,
-            legacy,
             cache: Mutex::new(BTreeMap::new()),
         })
     }
@@ -499,18 +473,11 @@ impl Storage {
         Ok(())
     }
 
-    fn root_offset(&self, set: u32) -> u64 {
-        if self.legacy.is_some() { HEADER + 8 * u64::from(set) } else { HEADER }
-    }
-
     fn set_path(&self, set: u32) -> std::path::PathBuf {
         self.path.join(format!("set-{set:08x}.idx"))
     }
 
     fn lookup(&self, set: u32) -> io::Result<Option<Arc<IndexFile>>> {
-        if let Some(file) = &self.legacy {
-            return Ok(Some(Arc::clone(file)));
-        }
         let mut cache = self.cache.lock().map_err(|_| io::Error::other("index cache lock poisoned"))?;
         if let Some(file) = cache.get(&set) {
             return Ok(Some(Arc::clone(file)));
@@ -520,7 +487,7 @@ impl Storage {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        let file = Arc::new(IndexFile::existing(data, SET_START, self.narrow, false)?);
+        let file = Arc::new(IndexFile::existing(data, self.narrow, false)?);
         if cache.len() == CACHE_CAPACITY {
             cache.pop_first();
         }
@@ -536,33 +503,18 @@ impl Storage {
     /// Atomically inserts (set ID, key) pairs. Duplicate pairs are idempotent.
     pub fn insert_batch(&mut self, entries: impl IntoIterator<Item = (u32, u64)>) -> io::Result<()> {
         self.ready()?;
-        if let Some(file) = &self.legacy {
-            let mut edit = file.edit();
-            for (set, key) in entries {
-                self.validate_set(set)?;
-                edit.add(self.root_offset(set), key)?;
-            }
-            let (end, writes) = (edit.end, edit.writes);
-            if writes.is_empty() {
-                return Ok(());
-            }
-            self.poisoned = true;
-            self.publish(&encode_log(end, &writes))?;
-            self.apply_legacy(end, &writes)?;
-        } else {
-            let mut grouped = BTreeMap::<u32, Vec<u64>>::new();
-            for (set, key) in entries {
-                self.validate_set(set)?;
-                grouped.entry(set).or_default().push(key);
-            }
-            let batch = self.stage(grouped)?;
-            if batch.is_empty() {
-                return Ok(());
-            }
-            self.poisoned = true;
-            self.publish(&encode_batch(&batch))?;
-            self.apply_batch(&batch)?;
+        let mut grouped = BTreeMap::<u32, Vec<u64>>::new();
+        for (set, key) in entries {
+            self.validate_set(set)?;
+            grouped.entry(set).or_default().push(key);
         }
+        let batch = self.stage(grouped)?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.poisoned = true;
+        self.publish(&encode_batch(&batch))?;
+        self.apply_batch(&batch)?;
         self.clear_log()?;
         self.poisoned = false;
         Ok(())
@@ -572,13 +524,13 @@ impl Storage {
         let mut batch = Batch::new();
         for (set, keys) in grouped {
             let file = match File::open(self.set_path(set)) {
-                Ok(data) => IndexFile::existing(data, SET_START, self.narrow, false)?,
+                Ok(data) => IndexFile::existing(data, self.narrow, false)?,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => IndexFile::missing(self.narrow),
                 Err(err) => return Err(err),
             };
             let mut edit = file.edit();
             for key in keys {
-                edit.add(HEADER, key)?;
+                edit.add(key)?;
             }
             if !edit.writes.is_empty() {
                 batch.insert(set, (edit.end, edit.writes));
@@ -587,18 +539,12 @@ impl Storage {
         Ok(batch)
     }
 
-    fn apply_legacy(&mut self, end: u64, writes: &Writes) -> io::Result<()> {
-        let file = Arc::get_mut(self.legacy.as_mut().unwrap()).unwrap();
-        file.mapping.take();
-        file.apply(end, writes)
-    }
-
     fn apply_batch(&mut self, batch: &Batch) -> io::Result<()> {
         for (&set, (end, writes)) in batch {
             self.cache.get_mut().map_err(|_| io::Error::other("index cache lock poisoned"))?.remove(&set);
             let data = OpenOptions::new().read(true).write(true).create(true).truncate(false)
                 .open(self.set_path(set))?;
-            let mut file = IndexFile::existing(data, SET_START, self.narrow, true)?;
+            let mut file = IndexFile::existing(data, self.narrow, true)?;
             if *end < file.end {
                 return Err(invalid("redo would truncate a set file"));
             }
@@ -612,7 +558,7 @@ impl Storage {
         self.ready()?;
         self.validate_set(set)?;
         let Some(file) = self.lookup(set)? else { return Ok(false) };
-        let link = file.read_root(self.root_offset(set))?;
+        let link = file.read_root()?;
         if link.0 == 0 { Ok(false) } else { file.contains_node(link, 0, key) }
     }
 
@@ -639,8 +585,8 @@ impl Storage {
         };
         let left_view = left.view()?;
         let right_view = right.view()?;
-        let a = left_view.root(self.root_offset(a))?;
-        let b = right_view.root(self.root_offset(b))?;
+        let a = left_view.root()?;
+        let b = right_view.root()?;
         if a.0 == 0 || b.0 == 0 {
             return Ok(0);
         }
@@ -690,10 +636,10 @@ impl Storage {
         let files: Vec<_> = terms.iter().map(|&set| self.lookup(set)).collect::<io::Result<_>>()?;
         // Ten 6-bit levels plus the final 4-bit mask.
         let mut levels = vec![vec![DnfNode::Empty; terms.len()]; 11];
-        for ((root, set), file) in levels[0].iter_mut().zip(terms).zip(&files) {
+        for (root, file) in levels[0].iter_mut().zip(&files) {
             if let Some(file) = file {
                 let view = file.view()?;
-                let link = view.root(self.root_offset(set))?;
+                let link = view.root()?;
                 if link.0 != 0 {
                     *root = DnfNode::Branch(view.node(link, 0)?);
                 }
@@ -734,39 +680,34 @@ impl Storage {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        if let Some(file) = &self.legacy {
-            let (end, writes) = decode_log(&bytes, file.start, file.end, file.narrow, file.file_limit())?;
-            self.apply_legacy(end, &writes)?;
-        } else {
-            let batch = decode_batch(&bytes, self.sets, self.narrow)?;
-            self.apply_batch(&batch)?;
-        }
+        let batch = decode_batch(&bytes, self.sets, self.narrow)?;
+        self.apply_batch(&batch)?;
         self.clear_log()
     }
 }
 
 impl IndexFile {
-    fn existing(data: File, start: u64, narrow: bool, allow_empty: bool) -> io::Result<Self> {
+    fn existing(data: File, narrow: bool, allow_empty: bool) -> io::Result<Self> {
         let end = data.metadata()?.len();
         let limit = if narrow { NARROW_LIMIT } else { PAYLOAD };
-        if (end < start && !(allow_empty && end == 0)) || end > limit || end % 8 != 0 {
+        if (end < SET_START && !(allow_empty && end == 0)) || end > limit || end % 8 != 0 {
             return Err(invalid("invalid index length"));
         }
-        Ok(Self { data: Some(data), start, end, narrow, mapping: OnceLock::new() })
+        Ok(Self { data: Some(data), end, narrow, mapping: OnceLock::new() })
     }
 
     fn missing(narrow: bool) -> Self {
-        Self { data: None, start: SET_START, end: SET_START, narrow, mapping: OnceLock::new() }
+        Self { data: None, end: SET_START, narrow, mapping: OnceLock::new() }
     }
 
     fn edit(&self) -> Edit<'_> {
         Edit { storage: self, writes: BTreeMap::new(), end: self.end }
     }
 
-    fn read_root(&self, at: u64) -> io::Result<Link> {
+    fn read_root(&self) -> io::Result<Link> {
         let mut bytes = [0; 8];
         if let Some(data) = &self.data {
-            data.read_exact_at(&mut bytes, at)?;
+            data.read_exact_at(&mut bytes, HEADER)?;
         }
         decode_root(&bytes)
     }
@@ -786,7 +727,7 @@ impl IndexFile {
     fn node_length(&self, link: Link, depth: u32, end: u64) -> io::Result<usize> {
         let start = link.payload();
         let length = 8 + self.slot_width(depth) * link.capacity() as u64;
-        if !matches!(link.tag(), 1 | 2) || start < self.start || start % 8 != 0 || start + length > end {
+        if !matches!(link.tag(), 1 | 2) || start < SET_START || start % 8 != 0 || start + length > end {
             return Err(invalid("node offset is outside the index"));
         }
         Ok(length as usize)
@@ -941,9 +882,8 @@ struct ReadView<'a> {
 }
 
 impl<'a> ReadView<'a> {
-    fn root(self, at: u64) -> io::Result<Link> {
-        let at = at as usize;
-        decode_root(&self.bytes[at..at + 8])
+    fn root(self) -> io::Result<Link> {
+        decode_root(&self.bytes[HEADER as usize..SET_START as usize])
     }
 
     fn node(self, link: Link, depth: u32) -> io::Result<MappedNode<'a>> {
@@ -1126,26 +1066,21 @@ impl<'a> DnfQuery<'a> {
     }
 }
 
-fn encode_log(end: u64, writes: &Writes) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(LOG_MAGIC);
-    bytes.extend_from_slice(&end.to_le_bytes());
-    for (&offset, word) in writes {
-        bytes.extend_from_slice(&offset.to_le_bytes());
-        bytes.push(word.width);
-        bytes.extend_from_slice(word.bytes());
-    }
-    bytes.extend_from_slice(&checksum(&bytes).to_le_bytes());
-    bytes
-}
-
 fn encode_batch(batch: &Batch) -> Vec<u8> {
     let mut bytes = BATCH_MAGIC.to_vec();
     for (&set, (end, writes)) in batch {
-        let log = encode_log(*end, writes);
         bytes.extend_from_slice(&set.to_le_bytes());
-        bytes.extend_from_slice(&(log.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&log);
+        let length_pos = bytes.len();
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let record_start = bytes.len();
+        bytes.extend_from_slice(&end.to_le_bytes());
+        for (&offset, word) in writes {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            bytes.push(word.width);
+            bytes.extend_from_slice(word.bytes());
+        }
+        let length = (bytes.len() - record_start) as u64;
+        bytes[length_pos..record_start].copy_from_slice(&length.to_le_bytes());
     }
     bytes.extend_from_slice(&checksum(&bytes).to_le_bytes());
     bytes
@@ -1174,7 +1109,7 @@ fn decode_batch(bytes: &[u8], sets: u32, narrow: bool) -> io::Result<Batch> {
         if set >= sets || batch.contains_key(&set) {
             return Err(invalid("invalid set in batch redo"));
         }
-        batch.insert(set, decode_log(log, SET_START, SET_START, narrow, limit)?);
+        batch.insert(set, decode_set_writes(log, narrow, limit)?);
         entries = rest;
     }
     if batch.is_empty() {
@@ -1183,25 +1118,13 @@ fn decode_batch(bytes: &[u8], sets: u32, narrow: bool) -> io::Result<Batch> {
     Ok(batch)
 }
 
-fn decode_log(
-    bytes: &[u8],
-    start: u64,
-    current_end: u64,
-    narrow: bool,
-    limit: u64,
-) -> io::Result<(u64, BTreeMap<u64, Word>)> {
-    if bytes.len() < 28 || &bytes[..8] != LOG_MAGIC {
-        return Err(invalid("invalid redo header"));
-    }
-    let (payload, trailer) = bytes.split_at(bytes.len() - 4);
-    if checksum(payload) != u32::from_le_bytes(trailer.try_into().unwrap()) {
-        return Err(invalid("redo checksum mismatch"));
-    }
-    let end = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-    if end < current_end || end > limit || end % 8 != 0 {
+fn decode_set_writes(bytes: &[u8], narrow: bool, limit: u64) -> io::Result<(u64, Writes)> {
+    let (size, mut entries) = bytes.split_at_checked(8)
+        .ok_or_else(|| invalid("truncated set redo size"))?;
+    let end = u64::from_le_bytes(size.try_into().unwrap());
+    if end < SET_START || end > limit || end % 8 != 0 {
         return Err(invalid("invalid redo file length"));
     }
-    let mut entries = &payload[16..];
     let mut writes = BTreeMap::new();
     let mut previous = 0;
     while !entries.is_empty() {
@@ -1213,8 +1136,8 @@ fn decode_log(
         let size = usize::from(width);
         let valid_width = match width {
             8 => offset % 8 == 0,
-            2 | 4 if narrow => offset >= start && offset % 4 == 0,
-            2 => offset >= start && offset % 8 == 0,
+            2 | 4 if narrow => offset >= SET_START && offset % 4 == 0,
+            2 => offset >= SET_START && offset % 8 == 0,
             _ => false,
         };
         if !valid_width
@@ -1288,32 +1211,28 @@ mod tests {
     #[test]
     fn existing_terminal_changes_only_two_bytes_and_duplicate_writes_nothing() -> io::Result<()> {
         let dir = TestDir::new();
-        let mut index = Storage::create_with_slots(&dir.0, 2, true, true)?;
+        let mut index = Storage::create(&dir.0, 2)?;
         let first = u64::MAX - 15;
         index.insert_batch([(0, first), (0, first + 1)])?;
-        let before = fs::read(dir.0.join("index"))?;
-        let mut edit = Edit {
-            storage: index.legacy.as_deref().unwrap(),
-            writes: BTreeMap::new(),
-            end: index.legacy.as_ref().unwrap().end,
-        };
-        edit.add(index.root_offset(0), first + 9)?;
-        assert_eq!(edit.end, index.legacy.as_ref().unwrap().end);
+        let before = fs::read(index.set_path(0))?;
+        let file = index.lookup(0)?.unwrap();
+        let mut edit = file.edit();
+        edit.add(first + 9)?;
+        assert_eq!(edit.end, file.end);
         assert_eq!(edit.writes.len(), 1);
         let (&at, word) = edit.writes.first_key_value().unwrap();
         assert_eq!(word.width, 2);
+        drop(edit);
+        drop(file);
         index.insert(0, first + 9)?;
-        let after = fs::read(dir.0.join("index"))?;
+        let after = fs::read(index.set_path(0))?;
         assert_eq!(before.len(), after.len());
         assert_eq!(&before[..at as usize], &after[..at as usize]);
         assert_eq!(&before[at as usize + 2..], &after[at as usize + 2..]);
         assert!(index.contains(0, first + 9)?);
-        let mut edit = Edit {
-            storage: index.legacy.as_deref().unwrap(),
-            writes: BTreeMap::new(),
-            end: index.legacy.as_ref().unwrap().end,
-        };
-        edit.add(index.root_offset(0), first + 9)?;
+        let file = index.lookup(0)?.unwrap();
+        let mut edit = file.edit();
+        edit.add(first + 9)?;
         assert!(edit.writes.is_empty());
         Ok(())
     }
@@ -1321,20 +1240,20 @@ mod tests {
     #[test]
     fn promotion_keeps_existing_links_and_root_directly_addressable() -> io::Result<()> {
         let dir = TestDir::new();
-        let mut index = Storage::create_with_slots(&dir.0, 2, true, true)?;
+        let mut index = Storage::create(&dir.0, 2)?;
         let branches = [63, 37, 4, 12, 0, 35, 7, 19, 3];
         let keys = branches.map(|branch| (branch << 58) | 3);
         let pairs = |key| [(0, key), (1, key)];
         index.insert_batch(keys[..8].iter().copied().flat_map(pairs))?;
-        let old = index.legacy.as_ref().unwrap().read_root(index.root_offset(0))?;
+        let old = index.lookup(0)?.unwrap().read_root()?;
         assert_eq!(old.tag(), 1);
         index.insert_batch(pairs(keys[8]))?;
-        let root = index.legacy.as_ref().unwrap().read_root(index.root_offset(0))?;
+        let root = index.lookup(0)?.unwrap().read_root()?;
         assert_eq!(root.tag(), 2);
         assert!(root.payload() > old.payload());
         drop(index);
         let index = Storage::open(&dir.0)?;
-        assert_eq!(index.legacy.as_ref().unwrap().read_root(index.root_offset(0))?, root);
+        assert_eq!(index.lookup(0)?.unwrap().read_root()?, root);
         for key in keys {
             assert!(index.contains(0, key)?);
             assert!(!index.contains(0, key + 1)?);
@@ -1345,11 +1264,11 @@ mod tests {
     #[test]
     fn compact_node_shifts_links_containing_staged_mask_changes() -> io::Result<()> {
         let dir = TestDir::new();
-        let mut index = Storage::create_with_slots(&dir.0, 2, true, true)?;
+        let mut index = Storage::create(&dir.0, 2)?;
         index.insert_batch([(0, 32), (0, 33)])?;
-        let end = index.legacy.as_ref().unwrap().end;
+        let end = fs::metadata(index.set_path(0))?.len();
         index.insert_batch([(0, 39), (0, 0), (0, 38)])?;
-        assert_eq!(index.legacy.as_ref().unwrap().end, end);
+        assert_eq!(fs::metadata(index.set_path(0))?.len(), end);
         for key in [0, 32, 33, 38, 39] {
             assert!(index.contains(0, key)?);
         }
@@ -1362,23 +1281,17 @@ mod tests {
     #[test]
     fn redo_recovers_partially_applied_batch_and_ignores_unpublished_log() -> io::Result<()> {
         let dir = TestDir::new();
-        let mut index = Storage::create_with_slots(&dir.0, 3, true, true)?;
+        let mut index = Storage::create(&dir.0, 3)?;
         index.insert_batch([(0, 0), (1, 0), (0, 1), (1, 1)])?;
-        let mut edit = Edit {
-            storage: index.legacy.as_deref().unwrap(),
-            writes: BTreeMap::new(),
-            end: index.legacy.as_ref().unwrap().end,
-        };
-        edit.add(index.root_offset(0), 2)?;
-        edit.add(index.root_offset(1), 2)?;
-        edit.add(index.root_offset(2), u64::MAX)?;
-        let (end, writes) = (edit.end, edit.writes);
-        index.publish(&encode_log(end, &writes))?;
-        // Simulate failure after extending the file and writing only one field.
-        index.legacy.as_ref().unwrap().data.as_ref().unwrap().set_len(end)?;
+        let batch = index.stage(BTreeMap::from([(0, vec![2]), (1, vec![2]), (2, vec![u64::MAX])]))?;
+        index.publish(&encode_batch(&batch))?;
+        // Simulate failure after extending one set file and writing only one field.
+        let data = OpenOptions::new().write(true).open(index.set_path(0))?;
+        let (end, writes) = &batch[&0];
+        data.set_len(*end)?;
         let (&offset, word) = writes.first_key_value().unwrap();
-        index.legacy.as_ref().unwrap().data.as_ref().unwrap().write_all_at(word.bytes(), offset)?;
-        index.legacy.as_ref().unwrap().data.as_ref().unwrap().sync_data()?;
+        data.write_all_at(word.bytes(), offset)?;
+        data.sync_data()?;
         drop(index);
         let index = Storage::open(&dir.0)?;
         let mut out = [0; 16];
@@ -1398,24 +1311,15 @@ mod tests {
     #[test]
     fn narrow_redo_replays_adjacent_slots_after_a_mapped_query() -> io::Result<()> {
         let dir = TestDir::new();
-        let mut index = Storage::create_with_slots(&dir.0, 2, true, true)?;
+        let mut index = Storage::create(&dir.0, 2)?;
         index.insert_batch([(0, 0), (0, 16), (1, 0), (1, 16)])?;
         let mut out = [0; 4];
         assert_eq!(index.intersection(0, 1, Order::Ascending, &mut out)?, 2);
         index.insert_batch([(0, 32), (1, 32)])?;
         assert_eq!(index.intersection(0, 1, Order::Ascending, &mut out)?, 3);
-        let mut edit = Edit {
-            storage: index.legacy.as_deref().unwrap(),
-            writes: BTreeMap::new(),
-            end: index.legacy.as_ref().unwrap().end,
-        };
-        edit.add(index.root_offset(0), 48)?;
-        edit.add(index.root_offset(0), 64)?;
-        edit.add(index.root_offset(1), 48)?;
-        edit.add(index.root_offset(1), 64)?;
-        let (end, writes) = (edit.end, edit.writes);
-        assert!(writes.iter().any(|(&offset, word)| offset % 8 == 4 && word.width == 4));
-        index.publish(&encode_log(end, &writes))?;
+        let batch = index.stage(BTreeMap::from([(0, vec![48, 64]), (1, vec![48, 64])]))?;
+        assert!(batch[&0].1.iter().any(|(&offset, word)| offset % 8 == 4 && word.width == 4));
+        index.publish(&encode_batch(&batch))?;
         drop(index);
         let index = Storage::open(&dir.0)?;
         assert_eq!(index.intersection(0, 1, Order::Descending, &mut out)?, 4);
@@ -1426,25 +1330,21 @@ mod tests {
     #[test]
     fn bad_batch_does_not_change_the_index() -> io::Result<()> {
         let dir = TestDir::new();
-        let mut index = Storage::create_with_slots(&dir.0, 2, true, true)?;
+        let mut index = Storage::create(&dir.0, 2)?;
         assert!(index.insert_batch([(0, 0), (1, 0), (2, 1)]).is_err());
         assert!(!index.contains(0, 0)?);
         assert!(!index.contains(1, 0)?);
-        assert_eq!(index.legacy.as_ref().unwrap().end, index.legacy.as_ref().unwrap().start);
+        assert!(!index.set_path(0).exists());
+        assert!(!index.set_path(1).exists());
         Ok(())
     }
 
     #[test]
     fn corrupt_redo_is_rejected() -> io::Result<()> {
         let dir = TestDir::new();
-        let index = Storage::create_with_slots(&dir.0, 1, true, true)?;
-        let mut edit = Edit {
-            storage: index.legacy.as_deref().unwrap(),
-            writes: BTreeMap::new(),
-            end: index.legacy.as_ref().unwrap().end,
-        };
-        edit.add(index.root_offset(0), 42)?;
-        index.publish(&encode_log(edit.end, &edit.writes))?;
+        let index = Storage::create(&dir.0, 1)?;
+        let batch = index.stage(BTreeMap::from([(0, vec![42])]))?;
+        index.publish(&encode_batch(&batch))?;
         let log = OpenOptions::new().write(true).open(dir.0.join(LOG_NAME))?;
         log.write_all_at(&[0x40], 8)?;
         drop(index);
@@ -1492,7 +1392,7 @@ mod tests {
         index.publish(&encode_batch(&batch))?;
         let data = OpenOptions::new().read(true).write(true).open(index.set_path(0))?;
         let (end, writes) = &batch[&0];
-        IndexFile::existing(data, SET_START, true, false)?.apply(*end, writes)?;
+        IndexFile::existing(data, true, false)?.apply(*end, writes)?;
         // The last file was created but its contents did not reach disk.
         File::create(index.set_path(2))?;
         drop(index);
